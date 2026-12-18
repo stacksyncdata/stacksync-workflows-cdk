@@ -55,6 +55,8 @@ class _DiscoveredModule:
     version: str
     version_dir: str
     config: ModuleConfig
+    # The type of the error that stopped config.py from loading (the defaults are used instead), for /health
+    config_error: str | None = None
 
 
 def _load_stacksync_yml(root: str) -> dict[str, Any]:
@@ -109,17 +111,19 @@ def _parse_version(version_dir_name: str) -> str:
     return version_dir_name[1:] if version_dir_name.startswith("v") else version_dir_name
 
 
-def _load_module_config(version_dir: str, unique: str) -> ModuleConfig:
+def _load_module_config(version_dir: str, unique: str) -> tuple[ModuleConfig, str | None]:
+    """The module's CONFIG and, when config.py could not be loaded, the type of the error."""
     config_path = os.path.join(version_dir, "config.py")
     if not os.path.isfile(config_path):
-        return ModuleConfig()
+        return ModuleConfig(), None
     try:
         config_module = _import_from_path(f"{unique}_config", config_path)
-    except Exception as error:  # a broken config.py must not sink the whole app
-        logging.getLogger(__name__).warning("Could not load %s: %s", config_path, error)
-        return ModuleConfig()
+    except Exception as error:
+        # The app keeps serving with the defaults, but /health answers 503 so a deploy never takes traffic with it
+        logging.getLogger(__name__).error("Could not load %s: %s", config_path, error)
+        return ModuleConfig(), type(error).__name__
     candidate = getattr(config_module, "CONFIG", None)
-    return candidate if isinstance(candidate, ModuleConfig) else ModuleConfig()
+    return (candidate if isinstance(candidate, ModuleConfig) else ModuleConfig()), None
 
 
 def _discover_modules(modules_dir: str) -> list[_DiscoveredModule]:
@@ -137,13 +141,14 @@ def _discover_modules(modules_dir: str) -> list[_DiscoveredModule]:
             if not os.path.isdir(version_dir) or not _VERSION_DIR.match(version_dir_name):
                 continue
             version = _parse_version(version_dir_name)
-            unique = f"{module_type}_v{version}"
+            config, config_error = _load_module_config(version_dir, f"{module_type}_v{version}")
             discovered.append(
                 _DiscoveredModule(
                     module_type=module_type,
                     version=version,
                     version_dir=version_dir,
-                    config=_load_module_config(version_dir, unique),
+                    config=config,
+                    config_error=config_error,
                 )
             )
     return discovered
@@ -374,8 +379,19 @@ def create_app(root: str | None = None) -> Flask:
     for module in modules:
         _register_module(app, module, connections)
 
+    # Handlers are imported above, so one that fails to import stops the app before it serves; what the app survives
+    # is listed here. Names and error types only: a message can quote a value.
+    failed_checks = [
+        {"check": f"module_config:{module.module_type}/v{module.version}", "reason": module.config_error}
+        for module in modules
+        if module.config_error
+    ]
+
     @app.get("/health")
     def health() -> Any:
+        """200 only when every module loaded completely; Cloud Run's startup probe waits for it."""
+        if failed_checks:
+            return jsonify({"data": {"status": "unhealthy", "failed_checks": failed_checks}}), 503
         return Response.success({"status": "healthy"})
 
     @app.get("/app-config")
