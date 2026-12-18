@@ -1,0 +1,39 @@
+name: Release channel
+# Community connectors install the CDK from the major-version branch (`@v1` in templates/connector/requirements.txt).
+# On every push to prod, move that branch to prod and tag the exact version from lib/pyproject.toml, so the channel
+# never drifts behind prod. A version whose major changes (2.0.0) moves a new `v2` branch and leaves `v1` alone, so
+# existing connectors never receive a breaking release.
+
+on:
+  push:
+    branches: [prod]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-channel
+  cancel-in-progress: false
+
+jobs:
+  advance:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Move the major branch and tag the version
+        run: |
+          version=$(sed -n 's/^version = "\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)"$/\1/p' lib/pyproject.toml)
+          [ -n "$version" ] || { echo "::error::no X.Y.Z version in lib/pyproject.toml"; exit 1; }
+          channel="v${version%%.*}"
+          # No --force: if the channel holds a commit prod does not have, the push is refused and the job fails
+          # instead of silently dropping that commit.
+          git push origin "HEAD:refs/heads/$channel"
+          if git ls-remote --exit-code --tags origin "refs/tags/v$version" >/dev/null; then
+            echo "Tag v$version already exists: bump lib/pyproject.toml for a new release tag"
+          else
+            git tag "v$version" && git push origin "v$version"
+          fi
+          echo "$channel -> $(git rev-parse --short HEAD), version $version"
